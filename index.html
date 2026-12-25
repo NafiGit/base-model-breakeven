@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Base model break-even</title>
+<style>
+:root{--bg:#0e0f12;--panel:#17191e;--line:#2a2d35;--text:#e9e7e2;--mute:#9b9890;--gold:#d4af37;--warn:#ff9b6a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:920px;margin:auto;padding:24px 16px}
+h1{color:var(--gold);margin:0 0 4px;font-size:26px}
+p{color:var(--mute);margin:4px 0 16px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));align-items:start}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;min-width:0}
+.field{margin-bottom:14px}
+label{display:block;color:var(--mute);font-size:13px}
+.row{display:flex;gap:10px;align-items:center}
+input[type=range]{flex:1;min-width:0;accent-color:var(--gold)}
+input[type=number]{width:140px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
+input:focus-visible,button:focus-visible{outline:2px solid var(--gold)}
+button{background:none;color:var(--gold);border:1px solid var(--gold);border-radius:6px;padding:6px 12px;cursor:pointer;font:inherit}
+.tag{display:inline-block;border:1px solid var(--gold);color:var(--gold);border-radius:99px;padding:1px 10px;font-size:12px;margin-bottom:12px}
+dl{margin:0;display:grid;grid-template-columns:1fr auto;gap:6px 12px}
+dt{color:var(--mute)}
+dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+#verdict{color:var(--gold);font-size:19px;margin:0 0 12px}
+#warnings{color:var(--warn);padding-left:18px}
+#error{color:var(--warn)}
+</style>
+</head>
+<body>
+<main>
+<h1>Base model break-even</h1>
+<p>Closed API (pay per token) against a self-hosted, post-trained open base model (pay per provisioned GPU-hour). Use one currency throughout.</p>
+<div class="grid">
+<section>
+  <span class="tag" id="tag">Sample data: made-up values, not quotes or benchmarks</span>
+  <div id="fields"></div>
+  <button type="button" id="reset">Reset to sample data</button>
+</section>
+<section aria-live="polite">
+  <p id="error" hidden></p>
+  <div id="results">
+    <p id="verdict"></p>
+    <dl id="numbers"></dl>
+    <ul id="warnings"></ul>
+  </div>
+</section>
+</div>
+<p>Ignores engineering time, accuracy differences, egress, peak load, redundancy and separate input/output pricing. A month is 730 hours.</p>
+</main>
+<script>
+"use strict";
+const HOURS = 730;
+// key, label, sample value, slider min, slider max, logarithmic, whole number
+const FIELDS = [
+  ["monthly_tokens","Tokens per month",2e9,1e6,1e12,true,true],
+  ["api_price_per_million","API price per million tokens",3,0.01,100,true,false],
+  ["gpu_hourly","GPU price per hour",2,0.1,50,true,false],
+  ["tokens_per_second","Tokens/s for one GPU while generating",1000,1,100000,true,false],
+  ["gpus","GPUs provisioned",2,1,64,false,true],
+  ["posttrain_cost","One-off post-training cost",5000,0,200000,false,false],
+  ["months","Months",12,1,60,false,true],
+  ["utilization","Utilization (fraction of time generating)",0.5,0.01,1,false,false]
+];
+
+function payback(cost, saving) { return saving <= 0 ? null : cost / saving; }
+
+function compute(i) {
+  for (const [key,,,,,, whole] of FIELDS) {
+    const v = i[key];
+    if (!Number.isFinite(v)) throw new Error(key + " must be a finite number");
+    if (key === "posttrain_cost") { if (v < 0) throw new Error(key + " must be 0 or more"); }
+    else if (v <= 0) throw new Error(key + " must be greater than 0");
+    if (whole && key !== "monthly_tokens" && !Number.isInteger(v)) throw new Error(key + " must be a whole number");
+  }
+  if (i.utilization > 1) throw new Error("utilization must be in (0, 1]");
+
+  const api = i.monthly_tokens / 1e6 * i.api_price_per_million;
+  const busy = i.monthly_tokens / (i.tokens_per_second * 3600);
+  const perGpu = HOURS * i.utilization;
+  const usable = i.gpus * perGpu;
+  const capacityTokens = usable * 3600 * i.tokens_per_second;
+  const required = Math.max(1, Math.ceil(busy / perGpu * (1 - 1e-12)));
+  const exceeded = required > i.gpus;
+  const self = i.gpus * i.gpu_hourly * HOURS;
+  let saving = api - self;
+  const breakeven = self / i.api_price_per_million * 1e6;
+  const sizedGpus = Math.max(i.gpus, required);
+  const sizedMonthly = sizedGpus * i.gpu_hourly * HOURS;
+
+  const warnings = [];
+  if (exceeded) warnings.push("Capacity exceeded: " + num(busy) + " busy GPU-hours needed, " + i.gpus +
+    " GPU(s) supply " + num(usable) + " at " + Math.round(i.utilization * 100) + "% utilization. GPUs required: " + required + ".");
+  if (breakeven > capacityTokens) warnings.push("Break-even volume is above the capacity of the chosen GPUs, so this setup cannot reach it.");
+
+  let cheaper;
+  if (exceeded) cheaper = "capacity_exceeded";
+  else if (Math.abs(saving) <= 1e-9) { cheaper = "equal"; saving = 0; }
+  else cheaper = saving > 0 ? "self_host" : "api";
+
+  const result = {
+    api_monthly_cost: api, busy_gpu_hours: busy, selfhost_monthly_cost: self,
+    capacity_tokens: capacityTokens, capacity_exceeded: exceeded, gpus_required: required,
+    breakeven_monthly_tokens: breakeven, breakeven_reachable: breakeven <= capacityTokens,
+    monthly_saving: saving,
+    payback_months: exceeded ? null : payback(i.posttrain_cost, saving),
+    api_total_cost: api * i.months,
+    selfhost_total_cost: self * i.months + i.posttrain_cost,
+    sized: { gpus: sizedGpus, selfhost_monthly_cost: sizedMonthly,
+      payback_months: payback(i.posttrain_cost, api - sizedMonthly),
+      selfhost_total_cost: sizedMonthly * i.months + i.posttrain_cost },
+    cheaper_monthly: cheaper, warnings: warnings
+  };
+  const all = Object.values(result).concat(Object.values(result.sized));
+  if (all.some(v => typeof v === "number" && !Number.isFinite(v))) throw new Error("inputs are too extreme: a result overflowed");
+  return result;
+}
+
+function num(v, d = 1) { return v.toLocaleString("en-US", {minimumFractionDigits: d, maximumFractionDigits: d}); }
+function months(v) { return v === null ? "never" : num(v) + " months"; }
+
+const $ = id => document.getElementById(id);
+const inputs = {};
+
+function toSlider(f, v) {
+  const [,,, min, max, log] = f;
+  const c = Math.min(max, Math.max(min, v));
+  return log ? Math.log(c / min) / Math.log(max / min) * 1000 : c;
+}
+function fromSlider(f, s) {
+  const [,,, min, max, log, whole] = f;
+  if (!log) return s;
+  const v = min * Math.pow(max / min, s / 1000);
+  return whole ? Math.round(v) : Number(v.toPrecision(3));
+}
+
+function render() {
+  const values = {};
+  for (const f of FIELDS) {
+    const raw = inputs[f[0]].number.value;
+    values[f[0]] = raw.trim() === "" ? NaN : Number(raw);
+  }
+  $("tag").hidden = !FIELDS.every(f => values[f[0]] === f[2]);
+  let r;
+  try { r = compute(values); }
+  catch (e) {
+    $("error").textContent = e.message; $("error").hidden = false; $("results").hidden = true;
+    return;
+  }
+  $("error").hidden = true; $("results").hidden = false;
+  $("verdict").textContent = {
+    self_host: "Self-hosting is cheaper per month",
+    api: "The API is cheaper per month",
+    equal: "Both cost the same per month",
+    capacity_exceeded: "These GPUs cannot serve this volume"
+  }[r.cheaper_monthly];
+  const n = values.months;
+  const rows = [
+    ["API monthly cost", num(r.api_monthly_cost, 2)],
+    ["Self-host monthly cost (provisioned)", num(r.selfhost_monthly_cost, 2)],
+    ["Busy GPU-hours needed per month", num(r.busy_gpu_hours)],
+    ["Token capacity per month", num(r.capacity_tokens, 0)],
+    ["Break-even tokens per month", num(r.breakeven_monthly_tokens, 0)]
+  ];
+  if (r.capacity_exceeded) {
+    const s = r.sized;
+    rows.push(["API total, " + n + " months", num(r.api_total_cost, 2)],
+      ["Self-host monthly with " + s.gpus + " GPUs", num(s.selfhost_monthly_cost, 2)],
+      ["Payback with " + s.gpus + " GPUs", months(s.payback_months)],
+      ["Self-host total with " + s.gpus + " GPUs", num(s.selfhost_total_cost, 2)]);
+  } else {
+    rows.push(["Monthly saving", num(r.monthly_saving, 2)],
+      ["Post-training payback", months(r.payback_months)],
+      ["API total, " + n + " months", num(r.api_total_cost, 2)],
+      ["Self-host total, " + n + " months", num(r.selfhost_total_cost, 2)]);
+  }
+  $("numbers").replaceChildren(...rows.flatMap(([k, v]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = v; return [dt, dd];
+  }));
+  $("warnings").replaceChildren(...r.warnings.map(w => {
+    const li = document.createElement("li"); li.textContent = w; return li;
+  }));
+}
+
+for (const f of FIELDS) {
+  const [key, label, value, min, max, log, whole] = f;
+  const box = document.createElement("div"); box.className = "field";
+  const lab = document.createElement("label"); lab.textContent = label; lab.htmlFor = key;
+  const row = document.createElement("div"); row.className = "row";
+  const range = document.createElement("input");
+  range.type = "range"; range.setAttribute("aria-label", label + " slider");
+  range.min = log ? 0 : min; range.max = log ? 1000 : max;
+  range.step = log || whole ? 1 : (key === "utilization" ? 0.01 : 100);
+  const number = document.createElement("input");
+  number.type = "number"; number.id = key; number.step = "any";
+  number.value = value; range.value = toSlider(f, value);
+  range.addEventListener("input", () => { number.value = fromSlider(f, Number(range.value)); render(); });
+  number.addEventListener("input", () => {
+    if (number.value !== "") range.value = toSlider(f, Number(number.value));
+    render();
+  });
+  row.append(range, number); box.append(lab, row); $("fields").append(box);
+  inputs[key] = {number, range};
+}
+$("reset").addEventListener("click", () => {
+  for (const f of FIELDS) { inputs[f[0]].number.value = f[2]; inputs[f[0]].range.value = toSlider(f, f[2]); }
+  render();
+});
+render();
+</script>
+</body>
+</html>
